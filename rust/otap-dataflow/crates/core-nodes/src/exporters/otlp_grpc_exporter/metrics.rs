@@ -15,6 +15,8 @@ use otel_arrow_dfe_telemetry_macros::{AttributeEnum, attribute_set, metric_set};
 use std::borrow::Cow;
 use tonic::{Code, Status};
 
+use super::super::tls_metrics::TlsInstallationMetrics;
+
 /// Actionable category for a failed OTLP gRPC export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, AttributeEnum)]
 pub(super) enum OtlpGrpcExporterErrorType {
@@ -119,6 +121,8 @@ pub(super) struct OtlpGrpcExporterMetrics {
     pub(super) boundary: ExporterMetrics,
     failures: MeasurementMetricSet<OtlpGrpcExporterFailureMetrics>,
     auth: Option<MetricSet<OtlpGrpcExporterAuthMetrics>>,
+    pub(super) tls: Option<TlsInstallationMetrics>,
+    tls_registration: Option<PipelineContext>,
 }
 
 impl OtlpGrpcExporterMetrics {
@@ -129,6 +133,8 @@ impl OtlpGrpcExporterMetrics {
         auth: Option<&dyn HttpClientAuthProvider>,
     ) -> Self {
         Self {
+            tls: None,
+            tls_registration: Some(pipeline_ctx.clone()),
             boundary: ExporterMetrics::register(pipeline_ctx),
             failures: OtlpGrpcExporterFailureMetrics::register(pipeline_ctx),
             auth: auth.map(|a| {
@@ -139,8 +145,22 @@ impl OtlpGrpcExporterMetrics {
                 if a.is_ready() {
                     metrics.ready.inc();
                 }
+
                 metrics
             }),
+        }
+    }
+
+    /// Defer registration until startup confirms automatic TLS reload is active.
+    pub(super) fn enable_tls_reload(&mut self) {
+        if let Some(pipeline) = self.tls_registration.take() {
+            self.tls = Some(TlsInstallationMetrics::register(&pipeline));
+        }
+    }
+
+    pub(super) fn observe_tls(&mut self, installed: u64, published: u64) {
+        if let Some(tls) = self.tls.as_mut() {
+            tls.observe(installed, published);
         }
     }
 
@@ -169,6 +189,9 @@ impl OtlpGrpcExporterMetrics {
 
     /// Reports all touched OTLP gRPC exporter metric buckets.
     pub(super) fn report(&mut self, reporter: &mut MetricsReporter) -> Result<(), TelemetryError> {
+        if let Some(tls) = self.tls.as_mut() {
+            tls.report(reporter)?;
+        }
         self.boundary.report(reporter)?;
         reporter
             .report_measurement(&mut self.failures)
@@ -189,6 +212,9 @@ impl OtlpGrpcExporterMetrics {
     ) -> Vec<MetricSetSnapshot> {
         self.record_auth_readiness(auth.is_none_or(HttpClientAuthProvider::is_ready));
         let mut snapshots = self.boundary.terminal_snapshots();
+        if let Some(tls) = self.tls.as_mut() {
+            snapshots.extend(tls.terminal_snapshots());
+        }
         snapshots.extend(self.failures.terminal_snapshots());
         if let Some(auth) = self.auth.as_mut() {
             snapshots.extend(auth.terminal_snapshots());
@@ -209,6 +235,23 @@ mod tests {
     fn new_metrics() -> OtlpGrpcExporterMetrics {
         let (pipeline_ctx, _) = test_pipeline_ctx_with_interests(Interests::NODE_INPUT_METRICS);
         OtlpGrpcExporterMetrics::register(&pipeline_ctx, None)
+    }
+
+    /// Scenario: exporters without active automatic TLS reload report and terminate.
+    /// Guarantees: neither periodic nor terminal reporting exposes TLS installation sets.
+    #[test]
+    fn inactive_reload_has_no_installation_metrics() {
+        let mut metrics = new_metrics();
+        let (rx, mut reporter) = MetricsReporter::create_new_and_receiver(16);
+        metrics.observe_tls(0, 1);
+        metrics.report(&mut reporter).unwrap();
+        let mut snapshots: Vec<_> = rx.try_iter().collect();
+        snapshots.extend(metrics.terminal_snapshots(None));
+        assert!(
+            !snapshots
+                .iter()
+                .any(|snapshot| { snapshot.descriptor().name.starts_with("exporter.tls.") })
+        );
     }
 
     /// Scenario: a bound auth provider becomes ready and is then invalidated

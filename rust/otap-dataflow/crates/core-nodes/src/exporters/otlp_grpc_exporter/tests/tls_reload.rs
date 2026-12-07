@@ -282,8 +282,8 @@ async fn failed_installation_waits_for_a_newer_generation() {
     let retired = Arc::downgrade(&generation);
     let settings = fixture.failing_settings();
     let mut installation = TlsPoolInstallation::new();
-    for _ in 0..7 {
-        installation
+    for index in 0..7 {
+        let outcome = installation
             .install(
                 &settings,
                 2,
@@ -293,6 +293,7 @@ async fn failed_installation_waits_for_a_newer_generation() {
                 &mut pool,
             )
             .await;
+        assert_eq!(outcome, (index == 0).then_some(false));
     }
     failed.try_recv().expect("failed generation reported");
     assert!(matches!(
@@ -312,9 +313,10 @@ async fn failed_installation_waits_for_a_newer_generation() {
     drop(generation);
 
     let newer = fixture.rotate("client-2").await;
-    installation
+    let outcome = installation
         .install(&settings, 2, 3, None, newer.clone(), &mut pool)
         .await;
+    assert_eq!(outcome, Some(false));
     failed.try_recv().expect("newer generation attempted");
     assert!(matches!(
         failed.try_recv(),
@@ -343,7 +345,7 @@ async fn repeated_rotations_release_retired_pools_and_channel_tasks() {
         let metrics = pool.take_metrics();
         let traces = pool.take_traces();
         let generation = fixture.rotate(&format!("client-{index}")).await;
-        installation
+        let outcome = installation
             .install(
                 &fixture.settings,
                 2,
@@ -353,6 +355,7 @@ async fn repeated_rotations_release_retired_pools_and_channel_tasks() {
                 &mut pool,
             )
             .await;
+        assert_eq!(outcome, Some(true));
         pool.release(logs);
         pool.release(metrics);
         pool.release(traces);
@@ -391,7 +394,7 @@ async fn shutdown_and_replacement_release_reload_state() {
             let generation = fixture.rotate("client-1").await;
             let retired = Arc::downgrade(&generation);
             let mut installation = TlsPoolInstallation::new();
-            installation
+            let outcome = installation
                 .install(
                     &fixture.failing_settings(),
                     2,
@@ -401,6 +404,7 @@ async fn shutdown_and_replacement_release_reload_state() {
                     &mut pool,
                 )
                 .await;
+            assert_eq!(outcome, Some(false));
             let mut task = LocalTlsReloadTask::start(fixture.provider.clone());
             tokio::task::yield_now().await;
             timeout(Duration::from_secs(1), task.stop())
@@ -432,6 +436,103 @@ struct HeldRequest {
     identity: Vec<u8>,
     metadata: MetadataMap,
     response: oneshot::Sender<Result<(), tonic::Status>>,
+}
+
+/// Scenario: idle exporters start and shut down with omitted, disabled, inline-only,
+/// or active file-backed polling configurations.
+/// Guarantees: only active reload registers installation telemetry, startup counts
+/// no attempts, and terminal zero gauges retain the exporter/pipeline/core scope.
+#[test]
+fn installation_metrics_require_active_file_backed_reload() {
+    otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
+    let dir = TempDir::new().expect("TLS fixtures");
+    let ca = generate_ca("installation telemetry CA");
+    let ca_file = dir.path().join("ca.crt");
+    std::fs::write(&ca_file, &ca.cert_pem).unwrap();
+    for (policy, file_backed, enabled) in [
+        (None, true, false),
+        (Some("disabled"), true, false),
+        (Some("poll"), false, false),
+        (Some("poll"), true, true),
+    ] {
+        let runtime = TestRuntime::new();
+        let registry = runtime.metrics_registry();
+        let pipeline = ControllerContext::new(registry.clone())
+            .pipeline_context_with("group".into(), "pipeline".into(), 7, 1, 0)
+            .with_node_context(
+                "tls-exporter".into(),
+                OTLP_EXPORTER_URN.into(),
+                otel_arrow_dfe_config::node::NodeKind::Exporter,
+                HashMap::new(),
+            );
+        let mut tls = serde_json::json!({"include_system_ca_certs_pool": false});
+        if file_backed {
+            tls["ca_file"] = serde_json::json!(ca_file);
+        } else {
+            tls["ca_pem"] = serde_json::json!(ca.cert_pem);
+        }
+        if let Some(mode) = policy {
+            tls["reload"] = serde_json::json!({"mode": mode});
+        }
+        let config = serde_json::from_value(serde_json::json!({
+            "grpc_endpoint": "https://localhost:4317",
+            "tls": tls,
+        }))
+        .unwrap();
+        let exporter = ExporterWrapper::local(
+            OTLPExporter {
+                config,
+                metrics: OtlpGrpcExporterMetrics::register(&pipeline, None),
+                auth_provider: None,
+            },
+            test_node(runtime.config().name.clone()),
+            Arc::new(NodeUserConfig::new_exporter_config(OTLP_EXPORTER_URN)),
+            runtime.config(),
+        );
+        runtime
+            .set_exporter(exporter)
+            .run_test(|ctx| async move {
+                ctx.send_shutdown(Instant::now() + Duration::from_secs(5), "done")
+                    .await
+                    .expect("shutdown idle exporter");
+            })
+            .run_validation(move |_, result| async move {
+                result.expect("exporter shutdown");
+                for (keep_all_zeroes, expected_sets) in [(false, 1), (true, 3)] {
+                    let mut sets = Vec::new();
+                    registry.visit_current_metrics_with_item_attrs(
+                        |descriptor, scope, item, values| {
+                            if descriptor.name.starts_with("exporter.tls.") {
+                                sets.push(descriptor.name);
+                                if descriptor.name == "exporter.tls.installation" {
+                                    assert!(keep_all_zeroes, "startup is not an attempt");
+                                    assert!(matches!(item, [("outcome", "success" | "failure")]));
+                                } else {
+                                    assert_eq!(descriptor.name, "exporter.tls.update");
+                                    assert!(item.is_empty());
+                                }
+                                assert!(values.into_iter().all(|(_, value)| value.is_zero()));
+                                let attrs: HashMap<_, _> = scope
+                                    .iter_attributes()
+                                    .map(|(key, value)| (key, value.to_string_value()))
+                                    .collect();
+                                assert_eq!(
+                                    attrs.get("node.id").map(String::as_str),
+                                    Some("tls-exporter")
+                                );
+                                assert_eq!(
+                                    attrs.get("pipeline.id").map(String::as_str),
+                                    Some("pipeline")
+                                );
+                                assert_eq!(attrs.get("core.id").map(String::as_str), Some("7"));
+                            }
+                        },
+                        keep_all_zeroes,
+                    );
+                    assert_eq!(sets.len(), if enabled { expected_sets } else { 0 });
+                }
+            });
+    }
 }
 
 struct HeldLogsService {
@@ -703,7 +804,7 @@ async fn inflight_rpc_survives_rotation_and_preserves_completion_routing() {
 
     let generation = fixture.rotate("client-1").await;
     let mut installation = TlsPoolInstallation::new();
-    installation
+    let outcome = installation
         .install(
             &fixture.settings,
             2,
@@ -713,6 +814,7 @@ async fn inflight_rpc_survives_rotation_and_preserves_completion_routing() {
             &mut pool,
         )
         .await;
+    assert_eq!(outcome, Some(true));
     assert_eq!(pool.generation, 1);
     assert_eq!(pool.channels.len(), 2);
     assert_eq!(pool.compression, Some(CompressionEncoding::Gzip));

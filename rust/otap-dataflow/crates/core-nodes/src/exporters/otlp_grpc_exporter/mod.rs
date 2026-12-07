@@ -382,12 +382,12 @@ impl TlsPoolInstallation {
         compression: Option<CompressionEncoding>,
         generation: Arc<ClientTlsGeneration>,
         pool: &mut GrpcClientPool,
-    ) {
+    ) -> Option<bool> {
         if self
             .last_attempted_generation
             .is_some_and(|last| generation.number() <= last)
         {
-            return;
+            return None;
         }
         // Lazy construction does not contact the backend. Settings, cached system
         // roots, and this snapshot cannot change, so retry only newer generations.
@@ -408,6 +408,7 @@ impl TlsPoolInstallation {
                     "otlp.exporter.grpc.tls_generation_installed",
                     generation = generation.number()
                 );
+                Some(true)
             }
             Err(error) => {
                 otel_warn!(
@@ -416,6 +417,7 @@ impl TlsPoolInstallation {
                     error = %error,
                     message = "keeping current gRPC channel pool; waiting for a newer TLS generation"
                 );
+                Some(false)
             }
         }
     }
@@ -485,6 +487,9 @@ impl Exporter<OtapPdata> for OTLPExporter {
         let reload_provider = tls_provider
             .filter(|provider| provider.is_file_backed() && provider.reload_interval().is_some());
         let reload_enabled = reload_provider.is_some();
+        if reload_enabled {
+            self.metrics.enable_tls_reload();
+        }
         let mut tls_updates = reload_provider
             .as_ref()
             .map(|provider| (Rc::clone(provider), provider.subscribe()));
@@ -599,17 +604,22 @@ impl Exporter<OtapPdata> for OTLPExporter {
                             Ok(()) => {
                                 if let Some((provider, _)) = tls_updates.as_ref() {
                                     let generation = provider.current();
-                                    if generation.number() > grpc_clients.generation {
-                                        tls_installation
-                                            .install(
+                                    if generation.number() > grpc_clients.generation
+                                        && let Some(metrics) = self.metrics.tls.as_mut()
+                                    {
+                                        metrics.installation(
+                                            grpc_clients.generation,
+                                            generation.number(),
+                                            || provider.current().number(),
+                                            tls_installation.install(
                                                 &self.config.grpc,
                                                 num_connections,
                                                 max_in_flight,
                                                 compression,
                                                 generation,
                                                 &mut grpc_clients,
-                                            )
-                                            .await;
+                                            ),
+                                        ).await;
                                     }
                                 }
                             }
@@ -714,6 +724,10 @@ impl Exporter<OtapPdata> for OTLPExporter {
                             grpc_clients.release(client);
                         }
                     }
+                    if let Some((provider, _)) = tls_updates.as_ref() {
+                        self.metrics
+                            .observe_tls(grpc_clients.generation, provider.current().number());
+                    }
                     return Ok(TerminalState::new(
                         deadline,
                         self.metrics.terminal_snapshots(auth.as_deref()),
@@ -722,6 +736,10 @@ impl Exporter<OtapPdata> for OTLPExporter {
                 Message::Control(NodeControlMsg::CollectTelemetry {
                     mut metrics_reporter,
                 }) => {
+                    if let Some((provider, _)) = tls_updates.as_ref() {
+                        self.metrics
+                            .observe_tls(grpc_clients.generation, provider.current().number());
+                    }
                     _ = self.metrics.report(&mut metrics_reporter);
                 }
                 Message::PData(mut pdata) => {

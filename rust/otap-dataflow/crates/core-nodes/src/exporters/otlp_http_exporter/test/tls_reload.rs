@@ -85,7 +85,7 @@ impl RunningExporter {
         self.pdata.send(pdata).await.unwrap();
     }
 
-    pub(super) async fn stop(self) {
+    pub(super) async fn stop(self) -> TerminalState {
         self.control
             .send(NodeControlMsg::Shutdown {
                 deadline: Instant::now() + Duration::from_secs(1),
@@ -93,11 +93,109 @@ impl RunningExporter {
             })
             .await
             .unwrap();
-        let _terminal = timeout(Duration::from_secs(5), self.task)
+        timeout(Duration::from_secs(5), self.task)
             .await
             .expect("exporter shutdown deadline")
             .expect("exporter task")
-            .expect("exporter shutdown");
+            .expect("exporter shutdown")
+    }
+}
+
+/// Scenario: idle HTTP exporters start and terminate with omitted, disabled,
+/// inline-only, or active file-backed automatic TLS reload.
+/// Guarantees: only active reload emits installation metrics, startup records no
+/// attempts, and terminal zero gauges preserve exporter/pipeline/core scope.
+#[test]
+fn installation_metrics_require_active_file_backed_reload() {
+    otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
+    let dir = TempDir::new().expect("TLS fixtures");
+    let ca = generate_ca("HTTP installation telemetry CA");
+    let ca_file = dir.path().join("ca.crt");
+    std::fs::write(&ca_file, &ca.cert_pem).unwrap();
+    for (policy, file_backed, enabled) in [
+        (None, true, false),
+        (Some("disabled"), true, false),
+        (Some("poll"), false, false),
+        (Some("poll"), true, true),
+    ] {
+        let runtime = TestRuntime::new();
+        let registry = runtime.metrics_registry();
+        let pipeline = ControllerContext::new(registry.clone())
+            .pipeline_context_with("group".into(), "pipeline".into(), 7, 1, 0)
+            .with_node_context(
+                "tls-exporter".into(),
+                OTLP_HTTP_EXPORTER_URN.into(),
+                otel_arrow_dfe_config::node::NodeKind::Exporter,
+                HashMap::new(),
+            );
+        let mut tls = serde_json::json!({"include_system_ca_certs_pool": false});
+        if file_backed {
+            tls["ca_file"] = serde_json::json!(ca_file);
+        } else {
+            tls["ca_pem"] = serde_json::json!(ca.cert_pem);
+        }
+        if let Some(mode) = policy {
+            tls["reload"] = serde_json::json!({"mode": mode});
+        }
+        let config = serde_json::from_value(serde_json::json!({
+            "endpoint": "https://localhost:4318",
+            "http": {"tls": tls},
+            "client_pool_size": 1,
+        }))
+        .unwrap();
+        let exporter = ExporterWrapper::local(
+            OtlpHttpExporter {
+                config,
+                metrics: OtlpHttpExporterMetrics::register(&pipeline, None),
+                auth_provider: None,
+            },
+            test_node(runtime.config().name.clone()),
+            Arc::new(NodeUserConfig::new_exporter_config(OTLP_HTTP_EXPORTER_URN)),
+            runtime.config(),
+        );
+        runtime
+            .set_exporter(exporter)
+            .run_test(|ctx| async move {
+                ctx.send_shutdown(Instant::now() + Duration::from_secs(5), "done")
+                    .await
+                    .expect("shutdown idle exporter");
+            })
+            .run_validation(move |_, result| async move {
+                result.expect("exporter shutdown");
+                for (keep_all_zeroes, expected_sets) in [(false, 1), (true, 3)] {
+                    let mut sets = Vec::new();
+                    registry.visit_current_metrics_with_item_attrs(
+                        |descriptor, scope, item, values| {
+                            if descriptor.name.starts_with("exporter.tls.") {
+                                sets.push(descriptor.name);
+                                if descriptor.name == "exporter.tls.installation" {
+                                    assert!(keep_all_zeroes, "startup is not an attempt");
+                                    assert!(matches!(item, [("outcome", "success" | "failure")]));
+                                } else {
+                                    assert_eq!(descriptor.name, "exporter.tls.update");
+                                    assert!(item.is_empty());
+                                }
+                                assert!(values.into_iter().all(|(_, value)| value.is_zero()));
+                                let attrs: HashMap<_, _> = scope
+                                    .iter_attributes()
+                                    .map(|(key, value)| (key, value.to_string_value()))
+                                    .collect();
+                                assert_eq!(
+                                    attrs.get("node.id").map(String::as_str),
+                                    Some("tls-exporter")
+                                );
+                                assert_eq!(
+                                    attrs.get("pipeline.id").map(String::as_str),
+                                    Some("pipeline")
+                                );
+                                assert_eq!(attrs.get("core.id").map(String::as_str), Some("7"));
+                            }
+                        },
+                        keep_all_zeroes,
+                    );
+                    assert_eq!(sets.len(), if enabled { expected_sets } else { 0 });
+                }
+            });
     }
 }
 
@@ -304,7 +402,7 @@ async fn newer_generation_wakes_retry_scheduler_before_previous_deadline() {
             let retry = tokio::time::sleep_until(installation.retry_at);
             tokio::pin!(retry);
             installation.queue(first.clone());
-            poll_fn(|cx| {
+            let outcome = poll_fn(|cx| {
                 installation.poll_install(cx, retry.as_mut(), &mut pool, |generation| {
                     assert_eq!(generation.number(), first.number());
                     Err(HttpClientError::InvalidConfig(
@@ -313,6 +411,7 @@ async fn newer_generation_wakes_retry_scheduler_before_previous_deadline() {
                 })
             })
             .await;
+            assert_eq!(outcome, Some(false));
             let old_deadline = installation.retry_at;
             assert_eq!(
                 old_deadline,
@@ -336,7 +435,7 @@ async fn newer_generation_wakes_retry_scheduler_before_previous_deadline() {
                 generation: newer.number(),
             });
             installation.queue(newer.clone());
-            tokio::time::timeout_at(
+            let outcome = tokio::time::timeout_at(
                 old_deadline,
                 poll_fn(|cx| {
                     installation.poll_install(cx, retry.as_mut(), &mut pool, |generation| {
@@ -347,6 +446,10 @@ async fn newer_generation_wakes_retry_scheduler_before_previous_deadline() {
             )
             .await
             .expect("new generation must wake scheduler before old retry");
+            assert_eq!(
+                outcome, None,
+                "starting construction is not a completed attempt"
+            );
             assert!(tokio::time::Instant::now() < old_deadline);
             assert!(build.is_none());
             assert_eq!(pool.generation, 0);
@@ -361,12 +464,13 @@ async fn newer_generation_wakes_retry_scheduler_before_previous_deadline() {
             );
 
             release.send(clients).unwrap();
-            poll_fn(|cx| {
+            let outcome = poll_fn(|cx| {
                 installation.poll_install(cx, retry.as_mut(), &mut pool, |_| {
                     panic!("completion must not start another build");
                 })
             })
             .await;
+            assert_eq!(outcome, Some(true));
             assert_eq!(pool.generation, newer.number());
             assert_eq!(pool.pool.len(), POOL_SIZE.get());
             assert!(installation.pending.is_none());
@@ -461,7 +565,7 @@ async fn pending_pool_builds_are_superseded_and_cancelled_without_blocking_progr
             drop(pool.get_client());
             release.send(()).unwrap();
             let result = (&mut installation.building.as_mut().unwrap().1).await;
-            installation.complete(result, &mut pool);
+            assert_eq!(installation.complete(result, &mut pool), None);
             assert_eq!(pool.generation, 0);
             assert_eq!(
                 installation.pending.as_ref().unwrap().number(),
@@ -696,7 +800,8 @@ async fn replacement_does_not_reuse_retired_tls_sessions_or_connections() {
 /// while an older export is held in flight, using an overridden logs endpoint.
 /// Guarantees: new requests use the new identity without restart, compression
 /// and sensitive headers survive rotation, and old success/new failure still
-/// route Ack/Nack with their original payloads before clean shutdown.
+/// route Ack/Nack with their original payloads; telemetry records local adoption
+/// rather than classifying backend rejection as an installation failure.
 #[test]
 fn exporter_rotates_mtls_with_an_inflight_request() {
     run_exporter_rotation(|_| {}, write_material, false);
@@ -705,7 +810,8 @@ fn exporter_rotates_mtls_with_an_inflight_request() {
 /// Scenario: Kubernetes replaces a projected Secret's ..data symlink while the
 /// HTTP exporter has an in-flight request on the previous CA and identity.
 /// Guarantees: coherent projected material installs, the old request completes,
-/// and new exports use the new identity without restarting the exporter.
+/// new exports use the new identity without restarting the exporter, and the
+/// completed adoption is included in terminal installation telemetry.
 #[cfg(unix)]
 #[test]
 fn exporter_rotates_projected_mtls_with_an_inflight_request() {
@@ -825,7 +931,28 @@ fn run_exporter_rotation(setup: fn(&Path), rotate: fn(&Path, &GeneratedCa, &str)
             otel_arrow_dfe_otap::testing::next_nack(nack).unwrap().0,
             456
         );
-        running.stop().await;
+        let terminal = running.stop().await;
+        let snapshots = terminal.metrics();
+        let attempt = snapshots
+            .iter()
+            .find(|snapshot| {
+                snapshot.descriptor().name == "exporter.tls.installation"
+                    && snapshot.measurement_attribute_value("outcome") == Some("success")
+            })
+            .expect("successful TLS adoption must be reported");
+        assert_eq!(attempt.get_metrics()[0].to_u64_lossy(), 1);
+        assert!(
+            !snapshots.iter().any(|snapshot| {
+                snapshot.descriptor().name == "exporter.tls.installation"
+                    && snapshot.measurement_attribute_value("outcome") == Some("failure")
+            }),
+            "backend rejection is not an installation failure"
+        );
+        let update = snapshots
+            .iter()
+            .find(|snapshot| snapshot.descriptor().name == "exporter.tls.update")
+            .expect("active TLS reload must report update state");
+        assert!(update.get_metrics().iter().all(|value| value.is_zero()));
         server.stop().await;
     }));
 }
@@ -926,11 +1053,11 @@ fn startup_only_policies_do_not_rotate_and_restart_loads_current_material() {
             write_material(fixture.dir.path(), &ca, "new-client");
             let _ = server.config.send_replace(server_config(&ca));
             rejected_identity(&mut running).await;
-            running.stop().await;
+            _ = running.stop().await;
             let mut running = RunningExporter::start(config(), &pipeline);
             let new = delivered_identity(&mut running, &mut server).await;
             assert_ne!(old, new);
-            running.stop().await;
+            _ = running.stop().await;
             server.stop().await;
         }
     }));
@@ -972,7 +1099,7 @@ fn replacement_changes_paths_and_policy_without_accepting_stale_updates() {
             .unwrap();
         let corrected = delivered_identity(&mut running, &mut server).await;
         assert_ne!(corrected, old);
-        running.stop().await;
+        _ = running.stop().await;
 
         let replacement = TlsFixture::new().await;
         let _ = server.config.send_replace(server_config(&replacement.ca));
@@ -991,7 +1118,7 @@ fn replacement_changes_paths_and_policy_without_accepting_stale_updates() {
         write_material(replacement.dir.path(), &new_ca, "replacement-client");
         let _ = server.config.send_replace(server_config(&new_ca));
         rejected_identity(&mut running).await;
-        running.stop().await;
+        _ = running.stop().await;
 
         let mut running = RunningExporter::start(
             fixture_config(&replacement, &server.endpoint, poll()),
@@ -1009,7 +1136,7 @@ fn replacement_changes_paths_and_policy_without_accepting_stale_updates() {
             delivered_identity(&mut running, &mut server).await,
             new_identity
         );
-        running.stop().await;
+        _ = running.stop().await;
         server.stop().await;
     }));
 }

@@ -296,7 +296,7 @@ impl TlsPoolInstallation {
 
     #[cfg(test)]
     fn start(&mut self, settings: &HttpClientSettings, pool_size: NonZeroUsize) {
-        self.start_with(|generation| {
+        _ = self.start_with(|generation| {
             HttpClientPool::start_tls_build(settings, pool_size, generation)
         });
     }
@@ -304,9 +304,9 @@ impl TlsPoolInstallation {
     fn start_with(
         &mut self,
         build: impl FnOnce(Arc<ClientTlsGeneration>) -> Result<HttpClientPoolBuild, HttpClientError>,
-    ) {
+    ) -> Option<bool> {
         if self.building.is_some() {
-            return;
+            return None;
         }
         let generation = self
             .pending
@@ -314,8 +314,14 @@ impl TlsPoolInstallation {
             .expect("pending TLS installation")
             .clone();
         match build(generation.clone()) {
-            Ok(build) => self.building = Some((generation, build)),
-            Err(error) => self.failed(generation, error),
+            Ok(build) => {
+                self.building = Some((generation, build));
+                None
+            }
+            Err(error) => {
+                self.failed(generation, error);
+                Some(false)
+            }
         }
     }
 
@@ -325,19 +331,17 @@ impl TlsPoolInstallation {
         mut retry: std::pin::Pin<&mut tokio::time::Sleep>,
         pool: &mut HttpClientPool,
         build: impl FnOnce(Arc<ClientTlsGeneration>) -> Result<HttpClientPoolBuild, HttpClientError>,
-    ) -> Poll<()> {
+    ) -> Poll<Option<bool>> {
         if let Some((_, building)) = self.building.as_mut() {
             if let Poll::Ready(result) = std::pin::Pin::new(building).poll(cx) {
-                self.complete(result, pool);
-                return Poll::Ready(());
+                return Poll::Ready(self.complete(result, pool));
             }
         } else if self.pending.is_some() {
             if retry.deadline() != self.retry_at {
                 retry.as_mut().reset(self.retry_at);
             }
             if retry.poll(cx).is_ready() {
-                self.start_with(build);
-                return Poll::Ready(());
+                return Poll::Ready(self.start_with(build));
             }
         }
         Poll::Pending
@@ -347,7 +351,7 @@ impl TlsPoolInstallation {
         &mut self,
         result: Result<HttpClientPool, HttpClientError>,
         pool: &mut HttpClientPool,
-    ) {
+    ) -> Option<bool> {
         let (generation, _build) = self.building.take().expect("completed TLS build");
         // A newer publication supersedes this job, but never starts a second job concurrently.
         if self
@@ -355,7 +359,7 @@ impl TlsPoolInstallation {
             .as_ref()
             .is_none_or(|pending| pending.number() != generation.number())
         {
-            return;
+            return None;
         }
         match result {
             Ok(replacement) => {
@@ -366,8 +370,12 @@ impl TlsPoolInstallation {
                     "otlp.exporter.http.tls_generation_installed",
                     generation = generation.number()
                 );
+                Some(true)
             }
-            Err(error) => self.failed(generation, error),
+            Err(error) => {
+                self.failed(generation, error);
+                Some(false)
+            }
         }
     }
 
@@ -405,7 +413,7 @@ impl TlsPoolInstallation {
         self.start(settings, pool_size);
         if let Some((_, build)) = self.building.as_mut() {
             let result = build.await;
-            self.complete(result, pool);
+            _ = self.complete(result, pool);
         }
     }
 }
@@ -472,6 +480,9 @@ impl Exporter<OtapPdata> for OtlpHttpExporter {
         let tls_provider = tls_provider
             .filter(|provider| provider.is_file_backed() && provider.reload_interval().is_some());
         let reload_enabled = tls_provider.is_some();
+        if reload_enabled {
+            self.metrics.enable_tls_reload();
+        }
         let mut tls_updates =
             reload_enabled.then(|| tls_provider.as_ref().expect("reload provider").subscribe());
         let mut tls_reload_task = reload_enabled.then(|| {
@@ -568,6 +579,7 @@ impl Exporter<OtapPdata> for OtlpHttpExporter {
                                 .expect("TLS updates require a provider")
                                 .current();
                             if generation.number() > client_pool.generation {
+                                self.metrics.observe_tls(client_pool.generation, generation.number());
                                 tls_installation.queue(generation);
                             }
                         }
@@ -582,7 +594,7 @@ impl Exporter<OtapPdata> for OtlpHttpExporter {
                     continue;
                 }
 
-                () = poll_fn(|cx| tls_installation.poll_install(
+                outcome = poll_fn(|cx| tls_installation.poll_install(
                     cx,
                     tls_install_retry.as_mut(),
                     &mut client_pool,
@@ -592,6 +604,14 @@ impl Exporter<OtapPdata> for OtlpHttpExporter {
                         generation,
                     ),
                 )) => {
+                    if let Some(success) = outcome
+                        && let Some(metrics) = self.metrics.tls.as_mut()
+                    {
+                        metrics.record_attempt(success);
+                    }
+                    if let Some(provider) = tls_provider.as_ref() {
+                        self.metrics.observe_tls(client_pool.generation, provider.current().number());
+                    }
                     continue;
                 }
 
@@ -662,6 +682,10 @@ impl Exporter<OtapPdata> for OtlpHttpExporter {
                             apply_auth_rejection(&mut auth, rejected_generation);
                         }
                     }
+                    if let Some(provider) = tls_provider.as_ref() {
+                        self.metrics
+                            .observe_tls(client_pool.generation, provider.current().number());
+                    }
                     return Ok(TerminalState::new(
                         deadline,
                         self.metrics.terminal_snapshots(auth.as_deref()),
@@ -669,7 +693,13 @@ impl Exporter<OtapPdata> for OtlpHttpExporter {
                 }
                 Message::Control(NodeControlMsg::CollectTelemetry {
                     mut metrics_reporter,
-                }) => _ = self.metrics.report(&mut metrics_reporter),
+                }) => {
+                    if let Some(provider) = tls_provider.as_ref() {
+                        self.metrics
+                            .observe_tls(client_pool.generation, provider.current().number());
+                    }
+                    _ = self.metrics.report(&mut metrics_reporter);
+                }
                 Message::PData(mut pdata) => {
                     let signal_type = pdata.signal_type();
                     let mut attempt = self.metrics.boundary.attempt(signal_type);
@@ -4438,7 +4468,7 @@ mod test {
                 );
                 assert_eq!(nack.permanent, expect_permanent_nack);
             }
-            exporter.stop().await;
+            _ = exporter.stop().await;
             server_cancellation_token.cancel();
         }));
     }

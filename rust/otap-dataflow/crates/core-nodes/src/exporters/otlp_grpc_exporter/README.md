@@ -392,6 +392,44 @@ this metric.
 Authentication `source` is the name of the HTTP client auth implementation (ex:
 `BearerAuth`) selected based on the auth capability configured.
 
+#### TLS update installation
+
+These metrics are registered only for active automatic client TLS reload
+(`tls.reload.mode: poll` with file-backed material). They use the existing
+exporter-instance node, pipeline, and core scope, without a `signal` dimension.
+
+| Metric | Instrument | Unit | Attributes | Description |
+| --- | --- | --- | --- | --- |
+| `exporter.tls.installation.attempts` | Counter | `{attempt}` | `outcome=success\|failure` | Completed replacement attempts, once per whole pool, not per connection. |
+| `exporter.tls.update.pending` | Gauge | `1` | None | `1` when newer validated material remains uninstalled; otherwise `0`. |
+| `exporter.tls.update.pending.duration` | Gauge | `s` | None | Monotonic elapsed seconds since the exporter first observed the current continuous pending period; `0` when caught up. |
+
+Failures retain the previous working credentials. gRPC attempts each published
+generation at most once and waits for newer material after an installation
+failure. Pending duration continues across failures and newer publications,
+including updates published during replacement construction. It clears only
+when installation catches up with the latest publication observed by the
+exporter. Coalesced publications need not each produce an attempt.
+
+Success means local adoption for new work, not a successful TLS handshake or
+backend acceptance. Already in-flight requests may finish using the previous
+configuration. Use delivery metrics and diagnostics to confirm exports.
+Startup is not an installation attempt; cancelled builds have no outcome.
+State resets on exporter restart or replacement. Existing periodic telemetry
+collection samples pending state even while idle, and shutdown includes a final
+sample and unreported outcomes.
+
+See [self-observability](../../../../../docs/self-observability.md) for telemetry
+access. Admin output can omit unobserved all-zero metric sets. For JSON inspection,
+use `format=json&reset=false&keep_all_zeroes=true`; this flag does not affect
+Prometheus or line-protocol output. Missing series do not establish healthy zero
+or active reload. Untouched outcome buckets are omitted unless zero retention
+is requested; retaining zeroes does not imply an installation was attempted.
+If an update stays pending, inspect
+`otlp.exporter.grpc.tls_generation_install_failed` logs for that exporter. If
+installation succeeds but exports fail, inspect delivery diagnostics and the
+backend's trust/authentication configuration.
+
 ### Events
 
 | Event | Severity | Description |
@@ -404,6 +442,8 @@ Authentication `source` is the name of the HTTP client auth implementation (ex:
 | `otlp.exporter.grpc.header_skip` | `debug` | A propagated transport header was skipped while building gRPC metadata. |
 | `otlp.exporter.grpc.auth.invalid` | `warn` | A credential from the auth provider could not be turned into a valid header. |
 | `otlp.exporter.grpc.auth.stream_closed` | `warn` | The auth provider closed its refresh stream; the last credential (if any) is reused and no longer refreshes. |
+| `otlp.exporter.grpc.tls_generation_installed` | `info` | Updated validated TLS material was installed for new work. |
+| `otlp.exporter.grpc.tls_generation_install_failed` | `warn` | Replacement failed; the working pool remains installed until a newer generation arrives. |
 
 ## Limits
 

@@ -33,3 +33,6 @@ pub mod otlp_http_exporter;
 
 #[cfg(feature = "otlp")]
 mod tls_reload;
+
+#[cfg(feature = "otlp")]
+mod tls_metrics;
